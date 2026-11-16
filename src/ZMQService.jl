@@ -1,0 +1,35 @@
+"""
+    ZMQService
+
+A request service and a broadcast over ZeroMQ, between Julia processes.
+
+A [`Server`](@ref) takes requests on a ROUTER socket, runs each through its handler and answers it,
+serving one client's requests in the order they were sent and different clients' at once. It
+publishes on an XPUB socket under topics, and tells its owner as subscribers come and go, so a topic
+can be computed only while someone wants it, and a newcomer can be sent the state it missed.
+
+A [`Client`](@ref) calls the server and subscribes to its topics. It keeps a heartbeat, knows whether
+the server is there, and reconnects (with its subscriptions) when the server comes back.
+
+Each server and client has its own ZMQ context and owns its sockets from one task each; nothing here
+is global. Values cross as Julia `Serialization`, or as raw bytes with [`publish_bytes`](@ref).
+"""
+module ZMQService
+
+using ZMQ
+using Serialization
+using FileWatching
+using TOML
+
+export Server, Client, ServiceInfo
+export publish, publish_bytes, subscribers, subscribed, on_subscribe, on_unsubscribe
+export call, send!, subscribe, unsubscribe, connected, wait_connected, on_connect, on_disconnect
+export discover, RemoteError, CallTimeout, NotConnected
+
+include("sockets.jl")
+include("wire.jl")
+include("discovery.jl")
+include("server.jl")
+include("client.jl")
+
+end
