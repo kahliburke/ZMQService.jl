@@ -129,6 +129,34 @@ function Base.close(w::Wake)
     nothing
 end
 
+"""
+Whether `e` is a ZMQ call interrupted by a signal (EINTR): the socket is fine and the call is made
+again. ZMQ.jl raises a `StateError` with only the error's text, so it is told by that text.
+"""
+function interrupted(e)
+    e isa ZMQ.StateError || return false
+    msg = String(e.msg)
+    msg == unsafe_string(ZMQ.lib.zmq_strerror(Cint(Libc.EINTR))) || occursin("Interrupted system call", msg)
+end
+
+"""
+    own!(step, running, what)
+
+A socket owner's loop: `step()` while `running[]`. A call a signal interrupted is made again; any other
+error ends the loop, logged, and the owner closes its socket after.
+"""
+function own!(step, running::Threads.Atomic{Bool}, what::AbstractString)
+    while running[]
+        try
+            step()
+        catch e
+            interrupted(e) && continue
+            running[] && @error "ZMQService: $what stopped" exception = (e, catch_backtrace())
+            return
+        end
+    end
+end
+
 "The longest a socket's path may be on this system (`sun_path` less its terminating NUL)."
 const IPC_PATH_MAX = Sys.isbsd() ? 103 : 107
 
@@ -146,4 +174,18 @@ bound_endpoint(sock::ZMQ.Socket) = String(rstrip(sock.last_endpoint, '\0'))
 function wait_task(t::Union{Task,Nothing}, secs::Real)
     t === nothing && return true
     timedwait(() -> istaskdone(t), Float64(secs); pollint = 0.01) === :ok
+end
+
+"""
+Close `ctx` once the tasks owning its sockets have closed them. Closing a context closes the sockets
+still open on it, from this task, so while an owner has not finished, the context is left open (and
+said so) rather than have its socket closed under it.
+"""
+function close_ctx(ctx::ZMQ.Context, owners, what)
+    if all(t -> wait_task(t, 2.0), owners)
+        close(ctx)
+    else
+        @warn "ZMQService: a socket's task has not finished; its context is left open" what
+    end
+    nothing
 end

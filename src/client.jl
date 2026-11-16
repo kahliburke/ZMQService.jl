@@ -85,32 +85,9 @@ const PING = encode(Ping())
 function dealer_loop(c::Client, sock::ZMQ.Socket)
     w = Wake(sock; tick = 0.1)
     c.dwake = w
-    pinged = 0.0
+    pinged = Ref(0.0)
     try
-        while c.running[]
-            t = time()
-            if c.heartbeat > 0 && t - pinged >= (c.up[] ? c.heartbeat : 0.1)
-                pinged = t
-                writable(sock) && send_frames(sock, (corr_bytes(HEARTBEAT), PING))
-                c.up[] && t - c.heard[] > 3c.heartbeat && went_down!(c)
-            end
-            while isready(c.sendq)
-                corr, payload = take!(c.sendq)
-                if writable(sock)
-                    send_frames(sock, (corr_bytes(corr), payload))
-                else
-                    answer!(c, corr, NotConnected(c.endpoint))
-                end
-            end
-            if readable(sock)
-                frames = recv_frames(sock)
-                length(frames) >= 3 && take_reply!(c, frames[1], frames[2], frames[3])
-            elseif !isready(c.sendq)
-                park!(w)
-            end
-        end
-    catch e
-        c.running[] && @error "ZMQService: the client's request loop stopped" endpoint = c.endpoint exception = (e, catch_backtrace())
+        own!(() -> dealer_step!(c, sock, w, pinged), c.running, "the request loop of the client of $(c.endpoint)")
     finally
         c.running[] = false
         close(w)
@@ -120,6 +97,29 @@ function dealer_loop(c::Client, sock::ZMQ.Socket)
                 try put!(inbox, NotConnected(c.endpoint)) catch end
             end
         end
+    end
+end
+
+function dealer_step!(c::Client, sock::ZMQ.Socket, w::Wake, pinged::Ref{Float64})
+    t = time()
+    if c.heartbeat > 0 && t - pinged[] >= (c.up[] ? c.heartbeat : 0.1)
+        pinged[] = t
+        writable(sock) && send_frames(sock, (corr_bytes(HEARTBEAT), PING))
+        c.up[] && t - c.heard[] > 3c.heartbeat && went_down!(c)
+    end
+    while isready(c.sendq)
+        corr, payload = take!(c.sendq)
+        if writable(sock)          # ZMQ.jl's send waits, unbounded, for room: only send when there is some
+            send_frames(sock, (corr_bytes(corr), payload))
+        else
+            answer!(c, corr, NotConnected(c.endpoint))
+        end
+    end
+    if readable(sock)
+        frames = recv_frames(sock)
+        length(frames) >= 3 && take_reply!(c, frames[1], frames[2], frames[3])
+    elseif !isready(c.sendq)
+        park!(w)
     end
 end
 
@@ -247,23 +247,23 @@ function sub_loop(c::Client, sock::ZMQ.Socket)
     w = Wake(sock)
     c.swake = w
     try
-        while c.running[]
-            while isready(c.subq)
-                on, prefix = take!(c.subq)
-                on ? ZMQ.subscribe(sock, prefix) : ZMQ.unsubscribe(sock, prefix)
-            end
-            if readable(sock)
-                frames = recv_frames(sock)
-                length(frames) >= 3 && deliver!(c, frames[1], frames[2], frames[3])
-            elseif !isready(c.subq)
-                park!(w)
-            end
-        end
-    catch e
-        c.running[] && @error "ZMQService: the client's broadcast loop stopped" endpoint = c.pub_endpoint exception = (e, catch_backtrace())
+        own!(() -> sub_step!(c, sock, w), c.running, "the broadcast loop of the client of $(c.pub_endpoint)")
     finally
         close(w)
         close(sock)
+    end
+end
+
+function sub_step!(c::Client, sock::ZMQ.Socket, w::Wake)
+    while isready(c.subq)
+        on, prefix = take!(c.subq)
+        on ? ZMQ.subscribe(sock, prefix) : ZMQ.unsubscribe(sock, prefix)
+    end
+    if readable(sock)
+        frames = recv_frames(sock)
+        length(frames) >= 3 && deliver!(c, frames[1], frames[2], frames[3])
+    elseif !isready(c.subq)
+        park!(w)
     end
 end
 
@@ -330,8 +330,6 @@ function Base.close(c::Client)
     for w in (c.dwake, c.swake)
         w === nothing || wake!(w)
     end
-    wait_task(c.dtask, 2.0)
-    wait_task(c.stask, 2.0)
-    close(c.ctx)
+    close_ctx(c.ctx, (c.dtask, c.stask), c.endpoint)
     nothing
 end

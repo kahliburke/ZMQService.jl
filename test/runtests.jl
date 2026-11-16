@@ -136,6 +136,18 @@ eventually(f, secs = 5.0) = timedwait(f, secs; pollint = 0.01) === :ok
         end
     end
 
+    @testset "a spawner that fails" begin
+        s = Server(x -> x + 1; spawn = f -> error("no threads today"), endpoint = "tcp://127.0.0.1:0", pub_endpoint = "tcp://127.0.0.1:0")
+        c = Client(ServiceInfo(s))
+        try
+            @test wait_connected(c)
+            @test call(c, 1) == 2          # served on the default pool instead
+            @test call(c, 2) == 3          # and the client's lane was not left waiting
+        finally
+            close(c); close(s)
+        end
+    end
+
     @testset "tcp" begin
         s = Server(x -> x * 2; endpoint = "tcp://127.0.0.1:0", pub_endpoint = "tcp://127.0.0.1:0")
         c = Client(ServiceInfo(s))

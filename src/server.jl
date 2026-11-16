@@ -102,28 +102,28 @@ function router_loop(s::Server, sock::ZMQ.Socket)
     w = Wake(sock)
     s.rwake = w
     try
-        while s.running[]
-            while isready(s.replies)
-                id, corr, status, payload = take!(s.replies)
-                try
-                    send_frames(sock, (id, corr, [status], payload))   # a client gone since is dropped by the ROUTER
-                catch e
-                    s.running[] || break
-                    @debug "reply not sent" exception = e
-                end
-            end
-            if readable(sock)
-                frames = recv_frames(sock)
-                length(frames) >= 3 && take_request!(s, frames[1], frames[2], frames[end])
-            elseif !isready(s.replies)
-                park!(w)
-            end
-        end
-    catch e
-        s.running[] && @error "ZMQService: the request loop stopped" server = s.name exception = (e, catch_backtrace())
+        own!(() -> router_step!(s, sock, w), s.running, "the request loop of $(s.name)")
     finally
         close(w)
         close(sock)
+    end
+end
+
+function router_step!(s::Server, sock::ZMQ.Socket, w::Wake)
+    while isready(s.replies)
+        id, corr, status, payload = take!(s.replies)
+        try
+            send_frames(sock, (id, corr, [status], payload))   # a client gone since is dropped by the ROUTER
+        catch e
+            interrupted(e) || s.running[] || return
+            @debug "reply not sent" exception = e
+        end
+    end
+    if readable(sock)
+        frames = recv_frames(sock)
+        length(frames) >= 3 && take_request!(s, frames[1], frames[2], frames[end])
+    elseif !isready(s.replies)
+        park!(w)
     end
 end
 
@@ -142,26 +142,40 @@ function take_request!(s::Server, id::Vector{UInt8}, corrb::Vector{UInt8}, paylo
         s.lanes[id] = Tuple{UInt64,Any}[]
         true
     end
-    start && s.spawn(() -> serve_lane(s, id, corr, req))
+    start || return nothing
+    run = () -> serve_lane(s, id, corr, req)
+    try
+        s.spawn(run)
+    catch e
+        # a spawner that fails must not drop the request, nor leave the client's lane waiting on it
+        @warn "ZMQService: the request spawner failed; serving on the default pool" server = s.name exception = e maxlog = 5
+        Threads.@spawn run()
+    end
     nothing
 end
 
 "Serve a client's requests, from `req` on through those it sent meanwhile, until none is left."
 function serve_lane(s::Server, id::Vector{UInt8}, corr::UInt64, req)
-    while true
-        status, value = try
-            OK, Base.invokelatest(s.handler, req)
-        catch e
-            @debug "handler failed" server = s.name exception = (e, catch_backtrace())
-            FAILED, sprint(showerror, e)
+    try
+        while true
+            status, value = try
+                OK, Base.invokelatest(s.handler, req)
+            catch e
+                @debug "handler failed" server = s.name exception = (e, catch_backtrace())
+                FAILED, sprint(showerror, e)
+            end
+            reply!(s, id, corr, status, value)
+            next = lock(s.lanes_lock) do
+                q = s.lanes[id]
+                isempty(q) ? (delete!(s.lanes, id); nothing) : popfirst!(q)
+            end
+            next === nothing && return
+            corr, req = next
         end
-        reply!(s, id, corr, status, value)
-        next = lock(s.lanes_lock) do
-            q = s.lanes[id]
-            isempty(q) ? (delete!(s.lanes, id); nothing) : popfirst!(q)
-        end
-        next === nothing && return
-        corr, req = next
+    catch e
+        # given up rather than left registered, which would hold the client's later requests forever
+        lock(() -> delete!(s.lanes, id), s.lanes_lock)
+        s.running[] && @error "ZMQService: a client's requests stopped being served" server = s.name exception = (e, catch_backtrace())
     end
 end
 
@@ -186,27 +200,27 @@ function pub_loop(s::Server, sock::ZMQ.Socket)
     w = Wake(sock)
     s.pwake = w
     try
-        while s.running[]
-            while isready(s.pubq)
-                frames = take!(s.pubq)
-                try
-                    send_frames(sock, frames)   # past a subscriber's high-water mark the XPUB drops, never waits
-                catch e
-                    s.running[] || break
-                    @debug "broadcast not sent" exception = e
-                end
-            end
-            if readable(sock)
-                subscription!(s, recv_bytes(sock))
-            elseif !isready(s.pubq)
-                park!(w)
-            end
-        end
-    catch e
-        s.running[] && @error "ZMQService: the broadcast loop stopped" server = s.name exception = (e, catch_backtrace())
+        own!(() -> pub_step!(s, sock, w), s.running, "the broadcast loop of $(s.name)")
     finally
         close(w)
         close(sock)
+    end
+end
+
+function pub_step!(s::Server, sock::ZMQ.Socket, w::Wake)
+    while isready(s.pubq)
+        frames = take!(s.pubq)
+        try
+            send_frames(sock, frames)   # past a subscriber's high-water mark the XPUB drops, never waits
+        catch e
+            interrupted(e) || s.running[] || return
+            @debug "broadcast not sent" exception = e
+        end
+    end
+    if readable(sock)
+        subscription!(s, recv_bytes(sock))
+    elseif !isready(s.pubq)
+        park!(w)
     end
 end
 
@@ -305,9 +319,7 @@ function Base.close(s::Server)
     for w in (s.rwake, s.pwake)
         w === nothing || wake!(w)
     end
-    wait_task(s.rtask, 2.0)
-    wait_task(s.ptask, 2.0)
-    close(s.ctx)
+    close_ctx(s.ctx, (s.rtask, s.ptask), s.name)
     if !isempty(s.discovery)
         info = discover(s.discovery)
         (info === nothing || info.pid == getpid()) && rm(s.discovery; force = true)
