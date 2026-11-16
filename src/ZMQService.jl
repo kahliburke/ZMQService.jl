@@ -12,7 +12,11 @@ A [`Client`](@ref) calls the server and subscribes to its topics. It keeps a hea
 the server is there, and reconnects (with its subscriptions) when the server comes back.
 
 Each server and client has its own ZMQ context and owns its sockets from one task each; nothing here
-is global. Values cross as Julia `Serialization`, or as raw bytes with [`publish_bytes`](@ref).
+is global. Values cross as Julia `Serialization`, or as raw bytes with [`publish_bytes`](@ref). A TCP
+endpoint is encrypted and authenticated with CURVE ([`ServerCurve`](@ref), [`ClientCurve`](@ref)).
+
+The socket handling is KaimonGate's and KaimonSlate's, with the lessons they were learned from kept
+beside the code (see sockets.jl).
 """
 module ZMQService
 
@@ -21,13 +25,14 @@ using Serialization
 using FileWatching
 using TOML
 
-export Server, Client, ServiceInfo
+export Server, Client, ServiceInfo, ServerCurve, ClientCurve
 export publish, publish_bytes, subscribers, subscribed, on_subscribe, on_unsubscribe
-export call, send!, subscribe, unsubscribe, connected, wait_connected, on_connect, on_disconnect
-export discover, RemoteError, CallTimeout, NotConnected
+export call, send!, subscribe, unsubscribe, connected, wait_connected, on_connect, on_disconnect, connect_to
+export discover, curve_keypair, curve_public, RemoteError, CallTimeout, NotConnected, Incompatible
 
 include("sockets.jl")
 include("wire.jl")
+include("curve.jl")
 include("discovery.jl")
 include("server.jl")
 include("client.jl")

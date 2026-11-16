@@ -27,8 +27,15 @@ function corr_of(b::AbstractVector{UInt8})
     id
 end
 
-"A request every server answers itself: with its name, process id and when it started."
+"""
+A request every server answers itself, on the task that reads requests rather than behind its
+handlers: with its name, process id, when it started, and its Julia version (whose `Serialization`
+the other side must read).
+"""
 struct Ping end
+
+"The Julia versions whose serialized values read alike: the same major and minor release."
+serial_version(v::VersionNumber = VERSION) = VersionNumber(v.major, v.minor)
 
 function encode(x)
     io = IOBuffer()
@@ -54,3 +61,9 @@ struct NotConnected <: Exception
     endpoint::String
 end
 Base.showerror(io::IO, e::NotConnected) = print(io, "NotConnected: no server at $(e.endpoint)")
+
+"The server runs a Julia whose serialized values this one cannot be sure to read."
+struct Incompatible <: Exception
+    why::String
+end
+Base.showerror(io::IO, e::Incompatible) = print(io, "Incompatible: ", e.why)

@@ -1,23 +1,32 @@
-# The server: requests on a ROUTER, broadcasts on an XPUB, each socket owned by a task of its own.
+# The server: requests on a ROUTER, broadcasts on an XPUB, each socket owned by a task of its own and
+# run under `supervise` (see sockets.jl).
 
 """
     Server(handler; name = "service", dir = nothing, endpoint = nothing, pub_endpoint = nothing,
-           spawn = f -> Threads.@spawn(f()), heartbeat = 1.0, pub_hwm = 10_000)
+           spawn = f -> Threads.@spawn(f()), heartbeat = 1.0, pub_hwm = 10_000,
+           max_message = 256 MiB, curve = nothing, insecure = false)
 
 Serve `handler(request) -> reply` to clients, and broadcast to them with [`publish`](@ref).
 
-Endpoints: with `dir`, the server binds IPC sockets there named after `name` and writes a discovery
-file `dir/name.toml` for clients to find it by ([`discover`](@ref)); `endpoint` and `pub_endpoint`
-bind elsewhere instead (`"tcp://127.0.0.1:0"` takes any free port), and are still written to the
-file when `dir` is given. A second server will not start over a file whose process is alive.
+Endpoints: with `dir`, the server binds IPC sockets there named after `name` (on Windows, which has
+no IPC, loopback TCP ports) and writes a discovery file `dir/name.toml` for clients to find it by
+([`discover`](@ref)); `endpoint` and `pub_endpoint` bind elsewhere instead (`"tcp://127.0.0.1:0"`
+takes any free port), and are still written to the file when `dir` is given. A second server will
+not start over a file whose process is alive. An IPC socket's file is readable by its owner only, and
+bound again if it is removed while the server runs.
 
-One client's requests are served one at a time in the order it sent them; different clients' run at
-once. `spawn(f)` starts the task that serves a client's waiting requests (it must not wait for `f`).
-A handler's error is sent back, and thrown at the caller as a [`RemoteError`](@ref).
+A TCP endpoint takes `curve`, a [`ServerCurve`](@ref): anyone who reaches an open one can have the
+server deserialize what they send, which can run code. `insecure = true` serves one open anyway.
+
+One client's requests are served one at a time in the order it sent them; different clients' at once.
+`spawn(f)` starts the task that serves a client's waiting requests (it must not wait for `f`). A
+handler's error is sent back and thrown at the caller as a [`RemoteError`](@ref). A ping is answered
+at once, whatever the handlers are doing.
 
 `heartbeat` is the interval in seconds of the ZMTP heartbeat on both sockets, which notices a client
-gone without closing. `pub_hwm` bounds the messages queued to a slow subscriber; past it its
-messages are dropped rather than held.
+gone without closing. `pub_hwm` bounds the messages queued to a slow subscriber; past it its messages
+are dropped rather than held. A message larger than `max_message` bytes is refused, its sender
+dropped.
 """
 mutable struct Server
     name::String
@@ -27,8 +36,11 @@ mutable struct Server
     started::Float64
     handler::Any
     spawn::Any
+    opts::NamedTuple                  # how its sockets are made: heartbeat, pub_hwm, max_message, curve
     ctx::ZMQ.Context
     running::Threads.Atomic{Bool}
+    exiting::Bool                     # closed as the process exits: nothing waits, the context is left to the OS
+    owners::Threads.Atomic{Int}       # owner tasks still running: the last one closes the context
     # replies for the ROUTER's owner to send: (client identity, corr, status, payload)
     replies::Channel{Tuple{Vector{UInt8},Vector{UInt8},UInt8,Vector{UInt8}}}
     # messages for the XPUB's owner to send
@@ -41,14 +53,16 @@ mutable struct Server
     subs_lock::ReentrantLock
     on_subscribe::Vector{Any}
     on_unsubscribe::Vector{Any}
-    rwake::Union{Wake,Nothing}
-    pwake::Union{Wake,Nothing}
+    rwake::Union{OwnerWake,Nothing}
+    pwake::Union{OwnerWake,Nothing}
     rtask::Union{Task,Nothing}
     ptask::Union{Task,Nothing}
+    ztask::Union{Task,Nothing}
 end
 
 function Server(handler; name::AbstractString = "service", dir = nothing, endpoint = nothing, pub_endpoint = nothing,
-                spawn = f -> Threads.@spawn(f()), heartbeat::Real = 1.0, pub_hwm::Integer = 10_000)
+                spawn = f -> Threads.@spawn(f()), heartbeat::Real = 1.0, pub_hwm::Integer = 10_000,
+                max_message::Integer = 256 * 2^20, curve::Union{Nothing,ServerCurve} = nothing, insecure::Bool = false)
     dir === nothing && (endpoint === nothing || pub_endpoint === nothing) &&
         throw(ArgumentError("give a directory to serve in, or both endpoints"))
     disc = ""
@@ -58,36 +72,48 @@ function Server(handler; name::AbstractString = "service", dir = nothing, endpoi
         other = discover(disc)
         other === nothing || error("$name is already served by process $(other.pid) (see $disc)")
     end
-    ep = something(endpoint, dir === nothing ? nothing : ipc_endpoint(joinpath(dir, name * ".req")))
-    pep = something(pub_endpoint, dir === nothing ? nothing : ipc_endpoint(joinpath(dir, name * ".pub")))
+    loopback = Sys.iswindows() && dir !== nothing          # Windows has no ipc://: loopback TCP, as an IPC socket would be
+    local_ep(ext) = loopback ? "tcp://127.0.0.1:0" : ipc_endpoint(joinpath(dir, name * ext))
+    ep = endpoint === nothing ? local_ep(".req") : String(endpoint)
+    pep = pub_endpoint === nothing ? local_ep(".pub") : String(pub_endpoint)
+    open_tcp = curve === nothing && !insecure && !(loopback && endpoint === nothing && pub_endpoint === nothing) &&
+               (ipc_path(ep) === nothing || ipc_path(pep) === nothing)
+    open_tcp && throw(ArgumentError("a TCP endpoint lets whoever reaches it have requests deserialized, which can run code: " *
+                                    "give `curve`, or `insecure = true` to serve it open"))
+    opts = (heartbeat = Float64(heartbeat), pub_hwm = Int(pub_hwm), max_message = Int(max_message), curve = curve)
     ctx = ZMQ.Context()
-    router = xpub = nothing
+    zap = router = xpub = nothing
     try
-        router = new_socket(ctx, ZMQ.ROUTER)
-        router.linger = 0
-        heartbeat!(router, heartbeat)
-        bind(router, ep)
-        ep = bound_endpoint(router)
-        xpub = new_socket(ctx, ZMQ.XPUB)
-        xpub.linger = 0
-        xpub.sndhwm = pub_hwm
-        setopt!(xpub, ZMQ_XPUB_VERBOSER, 1)   # every subscribe and unsubscribe, not only a topic's first and last
-        heartbeat!(xpub, heartbeat)
-        bind(xpub, pep)
-        pep = bound_endpoint(xpub)
+        if curve !== nothing && curve.allow !== nothing      # the ZAP handler binds before the sockets it authenticates
+            zap = new_socket(ctx, ZMQ.REP); zap.linger = 0; bind(zap, ZAP_ENDPOINT)
+        end
+        router = bind_socket(ctx, ZMQ.ROUTER, ep, opts); ep = bound_endpoint(router)
+        xpub = bind_socket(ctx, ZMQ.XPUB, pep, opts); pep = bound_endpoint(xpub)
     catch
-        router === nothing || close(router)
-        xpub === nothing || close(xpub)
+        for k in (zap, router, xpub)
+            k === nothing || try close(k) catch end
+        end
         close(ctx)
         rethrow()
     end
-    s = Server(String(name), ep, pep, disc, time(), handler, spawn, ctx, Threads.Atomic{Bool}(true),
+    s = Server(String(name), ep, pep, disc, time(), handler, spawn, opts, ctx, Threads.Atomic{Bool}(true), false,
+               Threads.Atomic{Int}(zap === nothing ? 2 : 3),
                Channel{Tuple{Vector{UInt8},Vector{UInt8},UInt8,Vector{UInt8}}}(Inf), Channel{Vector{Vector{UInt8}}}(Inf),
                Dict{Vector{UInt8},Vector{Tuple{UInt64,Any}}}(), ReentrantLock(), Dict{String,Int}(), ReentrantLock(),
-               Any[], Any[], nothing, nothing, nothing, nothing)
-    s.rtask = Threads.@spawn router_loop(s, router)
-    s.ptask = Threads.@spawn pub_loop(s, xpub)
-    isempty(disc) || write_discovery(disc, ServiceInfo(s))
+               Any[], Any[], nothing, nothing, nothing, nothing, nothing)
+    zap === nothing ||
+        (s.ztask = spawn_owner(() -> run_owner(s, zap, k -> zap_loop(s, k, curve.allow), () -> rebind(s, ZMQ.REP, ZAP_ENDPOINT),
+                                               "the CURVE handler of $name")))
+    s.rtask = spawn_owner(() -> run_owner(s, router, k -> router_loop(s, k), () -> rebind(s, ZMQ.ROUTER, s.endpoint),
+                                          "the request loop of $name"))
+    s.ptask = spawn_owner(() -> run_owner(s, xpub, k -> pub_loop(s, k), () -> rebind(s, ZMQ.XPUB, s.pub_endpoint),
+                                          "the broadcast loop of $name"))
+    try
+        isempty(disc) || write_discovery(disc, ServiceInfo(s))
+    catch
+        close(s)
+        rethrow()
+    end
     s
 end
 
@@ -96,34 +122,99 @@ ServiceInfo(s::Server) = ServiceInfo(; s.name, s.endpoint, s.pub_endpoint, pid =
 Base.isopen(s::Server) = s.running[]
 Base.show(io::IO, s::Server) = print(io, "Server(", repr(s.name), ", ", s.endpoint, ", ", s.pub_endpoint, isopen(s) ? "" : ", closed", ")")
 
-# ── requests ──────────────────────────────────────────────────────────────────
-
-function router_loop(s::Server, sock::ZMQ.Socket)
-    w = Wake(sock)
-    s.rwake = w
+"A ROUTER or XPUB made as the server's are, bound to `endpoint`, its IPC file readable by this user only."
+function bind_socket(ctx::ZMQ.Context, typ, endpoint::AbstractString, opts)
+    sock = new_socket(ctx, typ)
     try
-        own!(() -> router_step!(s, sock, w), s.running, "the request loop of $(s.name)")
-    finally
-        close(w)
+        sock.linger = 0                                    # close() never waits on unsent messages
+        heartbeat!(sock, opts.heartbeat)
+        if typ == ZMQ.XPUB
+            sock.sndhwm = opts.pub_hwm
+            setopt!(sock, ZMQ_XPUB_VERBOSER, 1)            # every subscribe and unsubscribe, not only a topic's first and last
+        else
+            max_message!(sock, opts.max_message)
+        end
+        opts.curve === nothing || curve_server!(sock, opts.curve)
+        bind(sock, endpoint)
+        p = ipc_path(endpoint)
+        p === nothing || chmod(p, 0o600)
+    catch
         close(sock)
+        rethrow()
+    end
+    sock
+end
+
+# A fresh socket in place of a dead one, on the same endpoint (its IPC file removed first, as a bind
+# over a stale one needs). Subscriptions start over: the subscribers' SUBs reconnect and send theirs again.
+function rebind(s::Server, typ, endpoint)
+    if typ == ZMQ.REP
+        k = new_socket(s.ctx, ZMQ.REP); k.linger = 0; bind(k, endpoint)
+        return k
+    end
+    p = ipc_path(endpoint)
+    p === nothing || rm(p; force = true)
+    typ == ZMQ.XPUB && lock(() -> empty!(s.subs), s.subs_lock)
+    bind_socket(s.ctx, typ, endpoint, s.opts)
+end
+
+"An owner task: `loop` on `sock` under `supervise`, then the socket closed, and the context once no owner is left."
+function run_owner(s::Server, sock::ZMQ.Socket, loop, rebuild, what)
+    try
+        sock = supervise(loop, sock, rebuild, s.running, what)
+    finally
+        try close(sock) catch end
+        Threads.atomic_sub!(s.owners, 1) == 1 && !s.exiting && try close(s.ctx) catch end
     end
 end
 
-function router_step!(s::Server, sock::ZMQ.Socket, w::Wake)
-    while isready(s.replies)
-        id, corr, status, payload = take!(s.replies)
-        try
-            send_frames(sock, (id, corr, [status], payload))   # a client gone since is dropped by the ROUTER
-        catch e
-            interrupted(e) || s.running[] || return
-            @debug "reply not sent" exception = e
+"""
+An IPC socket's file, looked at once a second while idle, bound again on the same socket if it is
+gone: it was removed, and new peers could no longer connect. The socket is kept, so the peers
+connected through it stay so. (A fresh socket in its place would not do: libzmq closes the old one on
+its own thread, and unlinks its path as it does, which by then is the new socket's file.)
+"""
+function keep_file!(sock::ZMQ.Socket, endpoint::AbstractString, looked::Ref{Float64})
+    path = ipc_path(endpoint)
+    (path === nothing || time() - looked[] < 1.0) && return
+    looked[] = time()
+    ispath(path) && return
+    @warn "ZMQService: a socket's file vanished; binding it again" path
+    bind(sock, endpoint)
+    chmod(path, 0o600)
+    nothing
+end
+
+# ── requests ──────────────────────────────────────────────────────────────────
+
+function router_loop(s::Server, sock::ZMQ.Socket)
+    w = OwnerWake(sock)
+    s.rwake = w
+    looked = Ref(time())
+    try
+        while s.running[]
+            send_replies!(s, sock)
+            if readable(sock)
+                frames = recv_frames(sock)
+                length(frames) >= 3 && take_request!(s, frames[1], frames[2], frames[end])
+            elseif !isready(s.replies)
+                keep_file!(sock, s.endpoint, looked)
+                park!(w)
+            end
         end
+        s.exiting || send_replies!(s, sock; until = time() + 1.0)   # the last replies, a moment to go
+        :stop
+    finally
+        s.rwake === w && (s.rwake = nothing)
+        close(w)
     end
-    if readable(sock)
-        frames = recv_frames(sock)
-        length(frames) >= 3 && take_request!(s, frames[1], frames[2], frames[end])
-    elseif !isready(s.replies)
-        park!(w)
+end
+
+# A reply the ROUTER cannot route (its client gone) or whose client's queue is full is dropped there.
+function send_replies!(s::Server, sock::ZMQ.Socket; until = Inf)
+    while isready(s.replies) && time() < until
+        id, corr, status, payload = take!(s.replies)
+        send_frames(sock, (id, corr, [status], payload))
     end
 end
 
@@ -135,7 +226,7 @@ function take_request!(s::Server, id::Vector{UInt8}, corrb::Vector{UInt8}, paylo
     catch e
         return reply!(s, id, corr, FAILED, "the request could not be read: " * sprint(showerror, e))
     end
-    req isa Ping && return reply!(s, id, corr, OK, (name = s.name, pid = getpid(), started = s.started))
+    req isa Ping && return reply!(s, id, corr, OK, (name = s.name, pid = getpid(), started = s.started, julia = string(VERSION)))
     start = lock(s.lanes_lock) do
         q = get(s.lanes, id, nothing)
         q === nothing || (push!(q, (corr, req)); return false)
@@ -184,43 +275,43 @@ function reply!(s::Server, id::Vector{UInt8}, corr::UInt64, status::UInt8, value
     payload = try
         encode(value)
     catch e
-        status = FAILED
+        status = FAILED                                   # still a reply, or the caller waits out its deadline for nothing
         encode("the reply could not be serialized: " * sprint(showerror, e))
     end
     s.running[] || return nothing
     put!(s.replies, (id, corr_bytes(corr), status, payload))
-    w = s.rwake
-    w === nothing || wake!(w)
+    wake!(s.rwake)
     nothing
 end
 
 # ── broadcasts ────────────────────────────────────────────────────────────────
 
 function pub_loop(s::Server, sock::ZMQ.Socket)
-    w = Wake(sock)
+    w = OwnerWake(sock)
     s.pwake = w
+    looked = Ref(time())
     try
-        own!(() -> pub_step!(s, sock, w), s.running, "the broadcast loop of $(s.name)")
+        while s.running[]
+            send_broadcasts!(s, sock)
+            if readable(sock)
+                subscription!(s, recv_bytes(sock))
+            elseif !isready(s.pubq)
+                keep_file!(sock, s.pub_endpoint, looked)
+                park!(w)
+            end
+        end
+        s.exiting || send_broadcasts!(s, sock; until = time() + 1.0)
+        :stop
     finally
+        s.pwake === w && (s.pwake = nothing)
         close(w)
-        close(sock)
     end
 end
 
-function pub_step!(s::Server, sock::ZMQ.Socket, w::Wake)
-    while isready(s.pubq)
-        frames = take!(s.pubq)
-        try
-            send_frames(sock, frames)   # past a subscriber's high-water mark the XPUB drops, never waits
-        catch e
-            interrupted(e) || s.running[] || return
-            @debug "broadcast not sent" exception = e
-        end
-    end
-    if readable(sock)
-        subscription!(s, recv_bytes(sock))
-    elseif !isready(s.pubq)
-        park!(w)
+# Past a subscriber's high-water mark the XPUB drops its copy, never waits.
+function send_broadcasts!(s::Server, sock::ZMQ.Socket; until = Inf)
+    while isready(s.pubq) && time() < until
+        send_frames(sock, take!(s.pubq))
     end
 end
 
@@ -303,23 +394,28 @@ publish_bytes(s::Server, topic::AbstractString, bytes::Vector{UInt8}) = enqueue_
 function enqueue_pub!(s::Server, topic, kind::UInt8, payload::Vector{UInt8})
     s.running[] || return nothing
     put!(s.pubq, Vector{UInt8}[Vector{UInt8}(codeunits(topic)), [kind], payload])
-    w = s.pwake
-    w === nothing || wake!(w)
+    wake!(s.pwake)
     nothing
 end
 
 """
-    close(s::Server)
+    close(s::Server; exiting = false)
 
-Stop serving: the sockets' tasks close them, and the discovery file goes. Requests being served
-finish, but their replies are not sent.
+Stop serving: the replies and broadcasts queued are sent for up to a second, the sockets' tasks close
+them and the context, and the discovery file goes. Requests still being served are not answered.
+
+`exiting` is for a close as the process exits (from `atexit`, which runs inside libuv's own loop):
+nothing waits then, and the context is left to the operating system.
 """
-function Base.close(s::Server)
+function Base.close(s::Server; exiting::Bool = false)
     Threads.atomic_xchg!(s.running, false) || return nothing
-    for w in (s.rwake, s.pwake)
-        w === nothing || wake!(w)
+    s.exiting = exiting
+    wake!(s.rwake); wake!(s.pwake)
+    if !exiting
+        for t in (s.rtask, s.ptask, s.ztask)
+            wait_task(t, 3.0) || @warn "ZMQService: a socket's task has not finished; its context is left open" server = s.name
+        end
     end
-    close_ctx(s.ctx, (s.rtask, s.ptask), s.name)
     if !isempty(s.discovery)
         info = discover(s.discovery)
         (info === nothing || info.pid == getpid()) && rm(s.discovery; force = true)

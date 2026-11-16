@@ -71,7 +71,7 @@ eventually(f, secs = 5.0) = timedwait(f, secs; pollint = 0.01) === :ok
             @test wait_connected(c)
             @test_throws CallTimeout call(c, 0.5; timeout = 0.1)
             close(s)
-            @test eventually(() -> !connected(c), 6.0)
+            @test eventually(() -> !connected(c), 9.0)
             @test_throws NotConnected call(c, 0.0)
         finally
             close(c); close(s)
@@ -137,7 +137,8 @@ eventually(f, secs = 5.0) = timedwait(f, secs; pollint = 0.01) === :ok
     end
 
     @testset "a spawner that fails" begin
-        s = Server(x -> x + 1; spawn = f -> error("no threads today"), endpoint = "tcp://127.0.0.1:0", pub_endpoint = "tcp://127.0.0.1:0")
+        s = Server(x -> x + 1; spawn = f -> error("no threads today"), endpoint = "tcp://127.0.0.1:0", pub_endpoint = "tcp://127.0.0.1:0",
+                   insecure = true)
         c = Client(ServiceInfo(s))
         try
             @test wait_connected(c)
@@ -148,13 +149,89 @@ eventually(f, secs = 5.0) = timedwait(f, secs; pollint = 0.01) === :ok
         end
     end
 
-    @testset "tcp" begin
-        s = Server(x -> x * 2; endpoint = "tcp://127.0.0.1:0", pub_endpoint = "tcp://127.0.0.1:0")
+    @testset "tcp: refused open unless asked for, encrypted with CURVE" begin
+        any_port = (endpoint = "tcp://127.0.0.1:0", pub_endpoint = "tcp://127.0.0.1:0")
+        @test_throws ArgumentError Server(identity; any_port...)
+        s = Server(x -> x * 2; any_port..., insecure = true)
         c = Client(ServiceInfo(s))
         try
             @test !endswith(s.endpoint, ":0")
             @test wait_connected(c)
             @test call(c, 21) == 42
+        finally
+            close(c); close(s)
+        end
+
+        spub, ssec = curve_keypair()
+        @test curve_public(ssec) == spub
+        s = Server(x -> x * 3; any_port..., curve = ServerCurve(ssec))
+        good = Client(ServiceInfo(s); curve = ClientCurve(spub))
+        plain = Client(ServiceInfo(s))
+        try
+            @test wait_connected(good) && call(good, 5) == 15
+            @test !wait_connected(plain; timeout = 1.0)          # no key: the handshake never completes
+        finally
+            close(good); close(plain); close(s)
+        end
+
+        cpub, csec = curve_keypair()
+        asked = String[]
+        s = Server(x -> x + 100; any_port..., curve = ServerCurve(ssec; allow = k -> (push!(asked, k); k == cpub)))
+        known = Client(ServiceInfo(s); curve = ClientCurve(spub; public = cpub, secret = csec))
+        stranger = Client(ServiceInfo(s); curve = ClientCurve(spub))
+        try
+            @test wait_connected(known) && call(known, 1) == 101
+            @test !wait_connected(stranger; timeout = 1.0)       # its key is not admitted
+            @test cpub in asked && length(unique(asked)) >= 2
+        finally
+            close(known); close(stranger); close(s)
+        end
+    end
+
+    @testset "a socket's file removed while serving: bound afresh" begin
+        dir = shortdir()
+        s = Server(x -> x - 1; name = "heal", dir)
+        c = connect_to(joinpath(dir, "heal.toml"); heartbeat = 0.2)
+        try
+            @test wait_connected(c) && call(c, 10) == 9
+            rm(joinpath(dir, "heal.req"))
+            @test eventually(() -> ispath(joinpath(dir, "heal.req")), 5.0)
+            @test eventually(() -> (try call(c, 3; timeout = 0.5) == 2 catch; false end), 10.0)
+        finally
+            close(c); close(s)
+        end
+    end
+
+    @testset "a server back on other ports: found again by its file" begin
+        dir = shortdir()
+        tcp = (endpoint = "tcp://127.0.0.1:0", pub_endpoint = "tcp://127.0.0.1:0", insecure = true)
+        s = Server(_ -> :first; name = "moves", dir, tcp...)
+        c = connect_to(joinpath(dir, "moves.toml"); heartbeat = 0.2, down_after = 1.0)
+        try
+            @test wait_connected(c) && call(c, nothing) === :first
+            old = s.endpoint
+            close(s)
+            s = Server(_ -> :second; name = "moves", dir, tcp...)
+            @test s.endpoint != old
+            @test eventually(() -> (try call(c, nothing; timeout = 0.5) === :second catch; false end), 10.0)
+            @test c.endpoint == s.endpoint
+        finally
+            close(c); close(s)
+        end
+    end
+
+    @testset "closed from its own callback" begin
+        dir = shortdir()
+        s = Server(identity; name = "self", dir)
+        c = connect_to(joinpath(dir, "self.toml"))
+        closed = Channel{Float64}(1)
+        try
+            subscribe((t, v) -> (t0 = time(); close(c); put!(closed, time() - t0)), c, "bye")
+            on_subscribe(t -> publish(s, "bye", 1), s)
+            @test wait_connected(c)
+            ZMQService.unsubscribe(c, "bye"); subscribe((t, v) -> (t0 = time(); close(c); put!(closed, time() - t0)), c, "bye")
+            @test take!(closed) < 1.0                       # the owner does not wait on itself
+            @test !isopen(c)
         finally
             close(c); close(s)
         end
