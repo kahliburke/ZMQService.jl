@@ -60,6 +60,10 @@ mutable struct Server
     ztask::Union{Task,Nothing}
 end
 
+"The discovery files this process's servers hold now: a file naming this process but none of them is left over."
+const SERVING = Set{String}()
+const SERVING_LOCK = ReentrantLock()
+
 function Server(handler; name::AbstractString = "service", dir = nothing, endpoint = nothing, pub_endpoint = nothing,
                 spawn = f -> Threads.@spawn(f()), heartbeat::Real = 1.0, pub_hwm::Integer = 10_000,
                 max_message::Integer = 256 * 2^20, curve::Union{Nothing,ServerCurve} = nothing, insecure::Bool = false)
@@ -70,6 +74,10 @@ function Server(handler; name::AbstractString = "service", dir = nothing, endpoi
         mkpath(dir)
         disc = joinpath(dir, name * ".toml")
         other = discover(disc)
+        # one this process wrote and no server of its own holds now (the process's state started afresh in
+        # place, keeping its pid) is left over: taken over, not refused
+        other !== nothing && other.pid == getpid() && !(abspath(disc) in lock(() -> copy(SERVING), SERVING_LOCK)) &&
+            (rm(disc; force = true); other = nothing)
         other === nothing || error("$name is already served by process $(other.pid) (see $disc)")
     end
     loopback = Sys.iswindows() && dir !== nothing          # Windows has no ipc://: loopback TCP, as an IPC socket would be
@@ -109,7 +117,7 @@ function Server(handler; name::AbstractString = "service", dir = nothing, endpoi
     s.ptask = spawn_owner(() -> run_owner(s, xpub, k -> pub_loop(s, k), () -> rebind(s, ZMQ.XPUB, s.pub_endpoint),
                                           "the broadcast loop of $name"))
     try
-        isempty(disc) || write_discovery(disc, ServiceInfo(s))
+        isempty(disc) || (write_discovery(disc, ServiceInfo(s)); lock(() -> push!(SERVING, abspath(disc)), SERVING_LOCK))
     catch
         close(s)
         rethrow()
@@ -417,6 +425,7 @@ function Base.close(s::Server; exiting::Bool = false)
         end
     end
     if !isempty(s.discovery)
+        lock(() -> delete!(SERVING, abspath(s.discovery)), SERVING_LOCK)
         info = discover(s.discovery)
         (info === nothing || info.pid == getpid()) && rm(s.discovery; force = true)
     end

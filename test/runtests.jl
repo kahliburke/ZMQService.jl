@@ -129,10 +129,23 @@ eventually(f, secs = 5.0) = timedwait(f, secs; pollint = 0.01) === :ok
             s = Server(_ -> 2; name = "again", dir)
             on_subscribe(t -> publish(s, "state", :second), s)
             @test take!(got) === :second                      # resubscribed on its own, and sent the state again
-            @test eventually(() -> connected(c) && call(c, nothing) == 2)
+            @test eventually(() -> connected(c) && (try; call(c, nothing) == 2; catch; false; end))   # asked again until the new one answers
             @test eventually(() -> ups[] >= 2)
         finally
             close(c); close(s)
+        end
+    end
+
+    @testset "a file this process left without a server: taken over; one a live server holds: refused" begin
+        dir = shortdir()
+        s = Server(_ -> 1; name = "left", dir); path = joinpath(dir, "left.toml")
+        @test_throws ErrorException Server(_ -> 2; name = "left", dir)          # held by a server of this process
+        lock(() -> delete!(ZMQService.SERVING, abspath(path)), ZMQService.SERVING_LOCK)   # as if this process's state started afresh
+        s2 = Server(_ -> 3; name = "left", dir)
+        try
+            c = Client(discover(path)); @test eventually(() -> connected(c) && call(c, nothing) == 3); close(c)
+        finally
+            close(s2); close(s)
         end
     end
 
