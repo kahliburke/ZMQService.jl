@@ -35,6 +35,12 @@ close(c); close(s)
 Over TCP, give the server a `ServerCurve` (keys from `curve_keypair()`) and its clients a `ClientCurve`
 with the server's public key; an open TCP endpoint is refused unless `insecure = true`.
 
+A server's `ServerCurve(secret; allow)` decides each client by its public key: `true` admits it trusted,
+its requests deserialized for the handler; a name admits it restricted, its requests never deserialized
+and answered as bytes by `Server(...; restricted = (name, bytes) -> bytes)`; anything else refuses it.
+A restricted client calls with `call_raw(c, bytes)`. Who sent a request is known before anything in it
+is read, from the CURVE handshake, so a key that is not trusted never has its bytes deserialized.
+
 ## License
 
 MIT (see `LICENSE`).

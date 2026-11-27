@@ -64,6 +64,8 @@ const ZMQ_ZAP_DOMAIN = 55
 const ZMQ_HEARTBEAT_IVL = 75
 const ZMQ_HEARTBEAT_TIMEOUT = 77
 const ZMQ_XPUB_VERBOSER = 78
+# A draft option in libzmq 4.3, in ZeroMQ_jll's build: with it, a ZAP domain no handler answers refuses.
+const ZMQ_ZAP_ENFORCE_DOMAIN = 93
 
 """
 Have libzmq send ZMTP heartbeats on `sock` every `ivl` seconds and drop a peer that has not answered
@@ -125,6 +127,51 @@ writable(sock::ZMQ.Socket) = (events(sock) & ZMQ.POLLOUT) != 0
 # a worker thread mid-computation.
 "A frame's bytes."
 recv_bytes(sock::ZMQ.Socket) = retrying(() -> recv(sock, Vector{UInt8}))
+
+# A frame with the ZAP user id of the connection it came on, which libzmq keeps on the received message.
+# The message is a `zmq_msg_t` allocated here and closed before returning, so no `Message` is left for a
+# finalizer to close on another thread (see `recv_bytes`).
+const MSG_T_BYTES = 64
+
+"A frame's bytes and its connection's ZAP user id (`\"\"` with none). Call when the socket is `readable`."
+function recv_bytes_from(sock::ZMQ.Socket)
+    m = Libc.malloc(MSG_T_BYTES)
+    m == C_NULL && throw(OutOfMemoryError())
+    try
+        ccall((:zmq_msg_init, ZMQ.lib.libzmq), Cint, (Ptr{Cvoid},), m)
+        while true
+            rc = ccall((:zmq_msg_recv, ZMQ.lib.libzmq), Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Cint), m, sock, 0)
+            rc >= 0 && break
+            Libc.errno() == Libc.EINTR && continue           # a signal interrupted it: again
+            throw(ZMQ.StateError(unsafe_string(ZMQ.lib.zmq_strerror(Libc.errno()))))
+        end
+        n = ccall((:zmq_msg_size, ZMQ.lib.libzmq), Csize_t, (Ptr{Cvoid},), m)
+        p = ccall((:zmq_msg_data, ZMQ.lib.libzmq), Ptr{UInt8}, (Ptr{Cvoid},), m)
+        bytes = unsafe_wrap(Array, p, n) |> copy
+        u = ccall((:zmq_msg_gets, ZMQ.lib.libzmq), Ptr{Cchar}, (Ptr{Cvoid}, Cstring), m, "User-Id")
+        bytes, u == C_NULL ? "" : unsafe_string(u)
+    finally
+        ccall((:zmq_msg_close, ZMQ.lib.libzmq), Cint, (Ptr{Cvoid},), m)
+        Libc.free(m)
+    end
+end
+
+"""
+    recv_frames_from(sock) -> (frames, user)
+
+All the frames of the message waiting on `sock`, and the ZAP user id of the connection they came on,
+read from the last frame (a ROUTER's identity frame is its own, not the connection's).
+"""
+function recv_frames_from(sock::ZMQ.Socket)
+    frames = Vector{UInt8}[]
+    user = ""
+    while true
+        bytes, user = recv_bytes_from(sock)
+        push!(frames, bytes)
+        retrying(() -> sock.rcvmore) || break
+    end
+    frames, user
+end
 
 "All the frames of the message waiting on `sock` (call when it is `readable`): once its first is in, the rest are too."
 function recv_frames(sock::ZMQ.Socket)

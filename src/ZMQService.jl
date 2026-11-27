@@ -27,7 +27,7 @@ using TOML
 
 export Server, Client, ServiceInfo, ServerCurve, ClientCurve
 export publish, publish_bytes, subscribers, subscribed, on_subscribe, on_unsubscribe
-export call, send!, subscribe, unsubscribe, connected, wait_connected, on_connect, on_disconnect, connect_to
+export call, call_raw, send!, subscribe, unsubscribe, connected, wait_connected, on_connect, on_disconnect, connect_to
 export discover, curve_keypair, curve_public, RemoteError, CallTimeout, NotConnected, Incompatible
 
 include("sockets.jl")

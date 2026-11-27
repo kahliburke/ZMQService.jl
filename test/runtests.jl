@@ -201,6 +201,47 @@ eventually(f, secs = 5.0) = timedwait(f, secs; pollint = 0.01) === :ok
         end
     end
 
+    @testset "a restricted client: named by its key, its bytes never deserialized" begin
+        any_port = (endpoint = "tcp://127.0.0.1:0", pub_endpoint = "tcp://127.0.0.1:0")
+        spub, ssec = curve_keypair()
+        (tpub, tsec), (rpub, rsec) = curve_keypair(), curve_keypair()
+        named = Ref(true)                                   # whether `allow` still names the restricted key
+        allow = k -> k == tpub ? true : (k == rpub && named[]) ? "bea" : false
+        heard = Tuple{String,Vector{UInt8}}[]
+        s = Server(x -> x * 2; any_port..., curve = ServerCurve(ssec; allow),
+                   restricted = (name, b) -> (push!(heard, (name, b)); "to $name: " * String(copy(b))))
+        trusted = Client(ServiceInfo(s); curve = ClientCurve(spub; public = tpub, secret = tsec))
+        bea = Client(ServiceInfo(s); curve = ClientCurve(spub; public = rpub, secret = rsec))
+        try
+            @test wait_connected(trusted) && call(trusted, 21) == 42
+            @test wait_connected(bea)                       # its heartbeat is answered without being read
+            @test String(call_raw(bea, "hello")) == "to bea: hello"
+            # A serialized request from it is not deserialized: the handler gets its bytes.
+            req = ZMQService.encode(21)
+            r = call_raw(bea, req)
+            @test r[1:8] == codeunits("to bea: ") && last(heard) == ("bea", req)
+            # Its `call` never reaches the handler, which would answer 42.
+            @test (try call(bea, 21) catch e; e end) != 42
+            @test all(h -> h[1] == "bea", heard)
+            # Named no longer: a new connection with that key is refused.
+            named[] = false
+            again = Client(ServiceInfo(s); curve = ClientCurve(spub; public = rpub, secret = rsec))
+            @test !wait_connected(again; timeout = 1.0)
+            close(again)
+        finally
+            close(trusted); close(bea); close(s)
+        end
+        # Without a restricted handler, a restricted client's requests are refused.
+        s = Server(identity; any_port..., curve = ServerCurve(ssec; allow = k -> k == rpub ? "bea" : false))
+        bea = Client(ServiceInfo(s); curve = ClientCurve(spub; public = rpub, secret = rsec))
+        try
+            @test wait_connected(bea)
+            @test_throws RemoteError call_raw(bea, "hello")
+        finally
+            close(bea); close(s)
+        end
+    end
+
     @testset "a socket's file removed while serving: bound afresh" begin
         dir = shortdir()
         s = Server(x -> x - 1; name = "heal", dir)

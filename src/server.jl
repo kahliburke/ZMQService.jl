@@ -4,7 +4,7 @@
 """
     Server(handler; name = "service", dir = nothing, endpoint = nothing, pub_endpoint = nothing,
            spawn = f -> Threads.@spawn(f()), heartbeat = 1.0, pub_hwm = 10_000,
-           max_message = 256 MiB, curve = nothing, insecure = false)
+           max_message = 256 MiB, curve = nothing, insecure = false, restricted = nothing)
 
 Serve `handler(request) -> reply` to clients, and broadcast to them with [`publish`](@ref).
 
@@ -17,6 +17,11 @@ bound again if it is removed while the server runs.
 
 A TCP endpoint takes `curve`, a [`ServerCurve`](@ref): anyone who reaches an open one can have the
 server deserialize what they send, which can run code. `insecure = true` serves one open anyway.
+
+A client the curve's `allow` admits under a name is restricted: its requests are never deserialized.
+`restricted(name, bytes) -> bytes` answers each, from the request's bytes, with the reply's bytes; a
+restricted client calls with [`call_raw`](@ref). Without `restricted`, such a client's requests are
+refused. Its heartbeat is answered as any client's.
 
 One client's requests are served one at a time in the order it sent them; different clients' at once.
 `spawn(f)` starts the task that serves a client's waiting requests (it must not wait for `f`). A
@@ -35,6 +40,7 @@ mutable struct Server
     discovery::String
     started::Float64
     handler::Any
+    restricted::Any                   # (name, bytes) -> bytes for a restricted client's requests, or nothing
     spawn::Any
     opts::NamedTuple                  # how its sockets are made: heartbeat, pub_hwm, max_message, curve
     ctx::ZMQ.Context
@@ -66,7 +72,8 @@ const SERVING_LOCK = ReentrantLock()
 
 function Server(handler; name::AbstractString = "service", dir = nothing, endpoint = nothing, pub_endpoint = nothing,
                 spawn = f -> Threads.@spawn(f()), heartbeat::Real = 1.0, pub_hwm::Integer = 10_000,
-                max_message::Integer = 256 * 2^20, curve::Union{Nothing,ServerCurve} = nothing, insecure::Bool = false)
+                max_message::Integer = 256 * 2^20, curve::Union{Nothing,ServerCurve} = nothing, insecure::Bool = false,
+                restricted = nothing)
     dir === nothing && (endpoint === nothing || pub_endpoint === nothing) &&
         throw(ArgumentError("give a directory to serve in, or both endpoints"))
     disc = ""
@@ -104,7 +111,7 @@ function Server(handler; name::AbstractString = "service", dir = nothing, endpoi
         close(ctx)
         rethrow()
     end
-    s = Server(String(name), ep, pep, disc, time(), handler, spawn, opts, ctx, Threads.Atomic{Bool}(true), false,
+    s = Server(String(name), ep, pep, disc, time(), handler, restricted, spawn, opts, ctx, Threads.Atomic{Bool}(true), false,
                Threads.Atomic{Int}(zap === nothing ? 2 : 3),
                Channel{Tuple{Vector{UInt8},Vector{UInt8},UInt8,Vector{UInt8}}}(Inf), Channel{Vector{Vector{UInt8}}}(Inf),
                Dict{Vector{UInt8},Vector{Tuple{UInt64,Any}}}(), ReentrantLock(), Dict{String,Int}(), ReentrantLock(),
@@ -203,8 +210,11 @@ function router_loop(s::Server, sock::ZMQ.Socket)
         while s.running[]
             send_replies!(s, sock)
             if readable(sock)
-                frames = recv_frames(sock)
-                length(frames) >= 3 && take_request!(s, frames[1], frames[2], frames[end])
+                frames, user = recv_frames_from(sock)
+                length(frames) >= 3 || continue
+                # who sent it is known before anything is decoded: a restricted client's bytes never are
+                isempty(user) ? take_request!(s, frames[1], frames[2], frames[end]) :
+                                take_restricted!(s, frames[1], frames[2], frames[end], user)
             elseif !isready(s.replies)
                 keep_file!(sock, s.endpoint, looked)
                 park!(w)
@@ -253,17 +263,64 @@ function take_request!(s::Server, id::Vector{UInt8}, corrb::Vector{UInt8}, paylo
     nothing
 end
 
+"A restricted client's request: its name and its bytes, never deserialized."
+struct Restricted
+    name::String
+    bytes::Vector{UInt8}
+end
+
+function take_restricted!(s::Server, id::Vector{UInt8}, corrb::Vector{UInt8}, payload::Vector{UInt8}, name::String)
+    corr = corr_of(corrb)
+    corr === nothing && return
+    # its heartbeat, answered by its corr: a client's heartbeat is a ping, here not read
+    corr == HEARTBEAT && return reply!(s, id, corr, OK, (name = s.name, pid = getpid(), started = s.started, julia = string(VERSION)))
+    req = Restricted(name, payload)
+    start = lock(s.lanes_lock) do
+        q = get(s.lanes, id, nothing)
+        q === nothing || (push!(q, (corr, req)); return false)
+        s.lanes[id] = Tuple{UInt64,Any}[]
+        true
+    end
+    start || return nothing
+    run = () -> serve_lane(s, id, corr, req)
+    try
+        s.spawn(run)
+    catch e
+        @warn "ZMQService: the request spawner failed; serving on the default pool" server = s.name exception = e maxlog = 5
+        Threads.@spawn run()
+    end
+    nothing
+end
+
+# A restricted client's request answered: the reply's bytes as they are, or a refusal's text as bytes.
+function serve_restricted(s::Server, req::Restricted)
+    s.restricted === nothing && return FAILED, Vector{UInt8}(codeunits("this service serves no restricted clients"))
+    try
+        r = Base.invokelatest(s.restricted, req.name, req.bytes)
+        r isa AbstractVector{UInt8} ? (OK, Vector{UInt8}(r)) :
+            r isa AbstractString ? (OK, Vector{UInt8}(codeunits(r))) : (FAILED, Vector{UInt8}(codeunits("the reply was not bytes")))
+    catch e
+        @debug "restricted handler failed" server = s.name exception = (e, catch_backtrace())
+        FAILED, Vector{UInt8}(codeunits(sprint(showerror, e)))
+    end
+end
+
 "Serve a client's requests, from `req` on through those it sent meanwhile, until none is left."
 function serve_lane(s::Server, id::Vector{UInt8}, corr::UInt64, req)
     try
         while true
-            status, value = try
-                OK, Base.invokelatest(s.handler, req)
-            catch e
-                @debug "handler failed" server = s.name exception = (e, catch_backtrace())
-                FAILED, sprint(showerror, e)
+            if req isa Restricted
+                status, bytes = serve_restricted(s, req)
+                reply_bytes!(s, id, corr, status, bytes)
+            else
+                status, value = try
+                    OK, Base.invokelatest(s.handler, req)
+                catch e
+                    @debug "handler failed" server = s.name exception = (e, catch_backtrace())
+                    FAILED, sprint(showerror, e)
+                end
+                reply!(s, id, corr, status, value)
             end
-            reply!(s, id, corr, status, value)
             next = lock(s.lanes_lock) do
                 q = s.lanes[id]
                 isempty(q) ? (delete!(s.lanes, id); nothing) : popfirst!(q)
@@ -276,6 +333,13 @@ function serve_lane(s::Server, id::Vector{UInt8}, corr::UInt64, req)
         lock(() -> delete!(s.lanes, id), s.lanes_lock)
         s.running[] && @error "ZMQService: a client's requests stopped being served" server = s.name exception = (e, catch_backtrace())
     end
+end
+
+function reply_bytes!(s::Server, id::Vector{UInt8}, corr::UInt64, status::UInt8, bytes::Vector{UInt8})
+    (corr == NO_REPLY || !s.running[]) && return nothing
+    put!(s.replies, (id, corr_bytes(corr), status, bytes))
+    wake!(s.rwake)
+    nothing
 end
 
 function reply!(s::Server, id::Vector{UInt8}, corr::UInt64, status::UInt8, value)

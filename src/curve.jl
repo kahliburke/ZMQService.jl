@@ -39,10 +39,12 @@ end
 """
     ServerCurve(secret; allow = nothing)
 
-A server's CURVE: its Z85 `secret` key, and `allow(client_public) -> Bool`, asked at each client's
-handshake whether to admit it by its Z85 public key. With no `allow`, any client that holds the
-server's public key is admitted: the traffic is encrypted and the server authenticated, the clients
-not.
+A server's CURVE: its Z85 `secret` key, and `allow(client_public)`, asked at each client's handshake
+what to make of it by its Z85 public key: `true` admits a trusted client, whose requests are
+deserialized and served by the handler; a non-empty string admits a restricted client under that
+name, whose requests are never deserialized and go as bytes to the server's `restricted` handler (see
+[`Server`](@ref)); anything else refuses it. With no `allow`, any client that holds the server's public
+key is admitted, trusted: the traffic is encrypted and the server authenticated, the clients not.
 """
 struct ServerCurve
     secret::String
@@ -77,7 +79,10 @@ const ZAP_ENDPOINT = "inproc://zeromq.zap.01"
 function curve_server!(sock::ZMQ.Socket, c::ServerCurve)
     setopt!(sock, ZMQ_CURVE_SERVER, 1)
     setopt!(sock, ZMQ_CURVE_SECRETKEY, c.secret)
-    c.allow === nothing || setopt!(sock, ZMQ_ZAP_DOMAIN, ZAP_DOMAIN)
+    if c.allow !== nothing
+        setopt!(sock, ZMQ_ZAP_DOMAIN, ZAP_DOMAIN)
+        setopt!(sock, ZMQ_ZAP_ENFORCE_DOMAIN, 1)          # a handshake the handler does not answer is refused, not admitted
+    end
     nothing
 end
 
@@ -91,7 +96,8 @@ end
 
 """
 The ZAP handler's loop: each CURVE handshake on the server's context arrives here as a request, and is
-answered 200 (admit) or 400 (refuse) by the server's `allow`. ZAP 1.0 request frames: version,
+answered 200 (admit) or 400 (refuse) by the server's `allow`, the user id it answers with marking a
+restricted client's connection, which every message on it then carries. ZAP 1.0 request frames: version,
 request id, domain, address, identity, mechanism, then the credentials (for CURVE, the client's 32 key
 bytes). ZAP only gates new handshakes: a client refused later stays connected until it reconnects.
 """
@@ -102,13 +108,15 @@ function zap_loop(s, sock::ZMQ.Socket, allow)
             if readable(sock)
                 frames = recv_frames(sock)
                 length(frames) >= 7 || continue
-                ok = try
-                    Base.invokelatest(allow, z85_encode(frames[7])) === true
+                a = try
+                    Base.invokelatest(allow, z85_encode(frames[7]))
                 catch e
                     @warn "ZMQService: the CURVE admission check failed; refusing" exception = e maxlog = 5
                     false
                 end
-                send_frames(sock, ("1.0", frames[2], ok ? "200" : "400", ok ? "OK" : "denied", "", ""))
+                user = a === true ? "" : a isa AbstractString && !isempty(a) && isvalid(a) && !occursin(r"[\x00-\x1f]", a) ? String(a) : nothing
+                send_frames(sock, ("1.0", frames[2], user === nothing ? "400" : "200", user === nothing ? "denied" : "OK",
+                                   something(user, ""), ""))
             else
                 park!(w)
             end

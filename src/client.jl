@@ -330,6 +330,32 @@ function call(c::Client, request; timeout::Real = 10.0)
 end
 
 """
+    call_raw(c::Client, bytes; timeout = 10.0) -> Vector{UInt8}
+
+Send `bytes` as a request and return the reply's bytes, neither serialized: how a client the server
+admits as restricted (see [`ServerCurve`](@ref)) calls it. A refusal or a failed request is thrown as
+a [`RemoteError`](@ref) with its text.
+"""
+function call_raw(c::Client, bytes::AbstractVector{UInt8}; timeout::Real = 10.0)
+    isopen(c) || throw(NotConnected(c.endpoint))
+    corr = Threads.atomic_add!(c.counter, UInt64(1)) + UInt64(1)
+    inbox = Channel{Any}(Inf)
+    lock(() -> c.pending[corr] = inbox, c.pending_lock)
+    r = try
+        put!(c.sendq, (corr, Vector{UInt8}(bytes)))
+        wake!(c.dwake)
+        await(inbox, time() + timeout)
+    finally
+        lock(() -> delete!(c.pending, corr), c.pending_lock)
+    end
+    r === nothing && throw(CallTimeout(timeout))
+    r isa Exception && throw(r)
+    status, payload = r
+    status == OK ? payload : throw(RemoteError(String(copy(payload))))
+end
+call_raw(c::Client, text::AbstractString; kw...) = call_raw(c, Vector{UInt8}(codeunits(text)); kw...)
+
+"""
     send!(c::Client, request)
 
 Send `request` without waiting, for no reply. It goes after the requests sent before it, and is
